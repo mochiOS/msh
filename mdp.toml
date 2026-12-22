@@ -3,5 +3,5 @@ format = 1
 [build]
 command = ["mdp", "pipeline", "--recipe", "mdp.recipe.json"]
 requires = ["native-sdk-context"]
-sources = []
+sources = ["rust-env", "libc-source"]
 artifact = "out/mdp/msh.tar.mdp"
