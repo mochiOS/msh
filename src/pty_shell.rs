@@ -13,6 +13,45 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+// Only publish the directory name and executable, never arguments or the job label.
+fn terminal_title(path: &std::path::Path, program: &str) -> String {
+    let directory = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let clean = |value: &str| {
+        value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect::<String>()
+    };
+    format!("{} — {}", clean(&directory), clean(program))
+}
+
+fn set_title(program: &str) {
+    if unsafe { libc::isatty(1) } != 1 || std::env::var("TERM").as_deref() != Ok("xterm-256color") {
+        return;
+    }
+    if let Ok(path) = std::env::current_dir() {
+        let mut stdout = io::stdout().lock();
+        let _ = write!(stdout, "\x1b]2;{}\x1b\\", terminal_title(&path, program));
+        let _ = stdout.flush();
+    }
+}
+
+fn print_prompt() -> io::Result<()> {
+    set_title("msh");
+    super::print_prompt()
+}
+
+#[test]
+fn title_excludes_parent_paths_and_terminal_controls() {
+    let path = std::path::Path::new("/home/user/文書\x07");
+    assert_eq!(terminal_title(path, "ed\x1bit"), "文書 — edit");
+    assert_eq!(terminal_title(std::path::Path::new("/"), "msh"), "/ — msh");
+}
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static HANGUP: AtomicBool = AtomicBool::new(false);
 extern "C" fn signal(number: i32) {
@@ -42,6 +81,7 @@ struct Job {
     id: usize,
     group: i32,
     label: String,
+    program: String,
     members: Members,
     attributes: Option<libc::termios>,
 }
@@ -285,6 +325,7 @@ impl Shell {
             id: 0,
             group: 0,
             label: label.to_owned(),
+            program: String::new(),
             members: Members::new(),
             attributes: None,
         };
@@ -303,6 +344,9 @@ impl Shell {
                     ));
                 }
                 let path = super::resolve_command_path(program)?;
+                if index == 0 {
+                    job.program = program.rsplit('/').next().unwrap_or(program).to_owned();
+                }
                 let endpoint = super::SHELL_ENDPOINT.load(Ordering::Relaxed).to_string();
                 let mut command = super::command::create(
                     &path,
@@ -345,6 +389,7 @@ impl Shell {
             drop(restore);
             return self.save(job);
         }
+        set_title(&job.program);
         let waited = self.wait(&mut job);
         let restored = restore.restore();
         if job.members.state() != State::Done {
@@ -380,6 +425,7 @@ impl Shell {
                 }
                 job.notify(libc::SIGCONT)?;
                 job.members.resume();
+                set_title(&job.program);
                 self.wait(&mut job)
             })();
             let restored = restore.restore();
@@ -434,14 +480,14 @@ impl Shell {
     fn run(&mut self) -> io::Result<()> {
         let mut line = Vec::new();
         let mut discarding = false;
-        super::print_prompt()?;
+        print_prompt()?;
         while !HANGUP.load(Ordering::Relaxed) {
             self.refresh()?;
             super::drain_terminal_feedback()?;
             if INTERRUPTED.swap(false, Ordering::Relaxed) {
                 line.clear();
                 writeln!(io::stdout())?;
-                super::print_prompt()?;
+                print_prompt()?;
             }
             let mut event = libc::pollfd {
                 fd: 0,
@@ -473,7 +519,7 @@ impl Shell {
                 line.clear();
                 discarding = false;
                 writeln!(io::stdout())?;
-                super::print_prompt()?;
+                print_prompt()?;
                 continue;
             }
             if !discarding && line.len() + count as usize > 64 * 1024 {
@@ -484,7 +530,7 @@ impl Shell {
             if discarding {
                 if count == 0 || bytes[..count as usize].ends_with(b"\n") {
                     discarding = false;
-                    super::print_prompt()?;
+                    print_prompt()?;
                 }
                 continue;
             }
@@ -504,7 +550,7 @@ impl Shell {
                 Err(_) => writeln!(io::stderr(), "msh: command is not UTF-8")?,
             }
             line.clear();
-            super::print_prompt()?;
+            print_prompt()?;
         }
         Ok(())
     }
