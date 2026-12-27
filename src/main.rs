@@ -786,6 +786,36 @@ fn run_command(line: &str, foreground_input: Option<&mut StdioInput>) -> io::Res
 
     match argv[0].as_str() {
         "exit" => Ok(false),
+        "ps" => {
+            let mut output = builtin_output(&command.redirects)?;
+            let mut records = vec![0; syscall::PROCESS_INFO_RECORD_SIZE * 256];
+            let count = syscall::call2(syscall::SyscallNumber::ListProcesses,
+                records.as_mut_ptr() as u64, records.len() as u64)
+                .map_err(|_| io::Error::other("process list unavailable"))?;
+            writeln!(output, "PID     MiB  NAME")?;
+            for row in records.chunks_exact(syscall::PROCESS_INFO_RECORD_SIZE).take(count as usize) {
+                let field = |i: usize| u64::from_ne_bytes(row[i..i+8].try_into().unwrap());
+                let name = String::from_utf8_lossy(row[48..].split(|b| *b == 0).next().unwrap());
+                if field(0) == 0 || field(16) == 4 || !name.to_lowercase().contains(
+                    &argv.get(1).map(|v| v.to_lowercase()).unwrap_or_default()) { continue; }
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                writeln!(output, "{:<6} {:>4}  {}", field(0), field(32) >> 20, name)?;
+            }
+            Ok(true)
+        }
+        "kill" => {
+            let (signal, pid) = match &argv[1..] {
+                [pid] => (15, pid),
+                [flag, pid] => (flag.strip_prefix('-').and_then(|n| n.parse::<i32>().ok())
+                    .filter(|n| (0..=64).contains(n)).ok_or_else(|| io::Error::other("invalid signal"))?, pid),
+                _ => return Err(io::Error::other("usage: kill [-signal] pid")),
+            };
+            let pid = pid.parse::<i32>().ok().filter(|p| *p > 1)
+                .ok_or_else(|| io::Error::other("expected a single positive pid above 1"))?;
+            // POSIX checks the calling session and signal permission.
+            if unsafe { libc::kill(pid, signal) } != 0 { return Err(io::Error::last_os_error()); }
+            Ok(true)
+        }
         "echo" => {
             let mut output = builtin_output(&command.redirects)?;
             writeln!(output, "{}", argv[1..].join(" "))?;

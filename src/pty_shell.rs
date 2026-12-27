@@ -469,7 +469,7 @@ impl Shell {
                     self.resume(argv.get(1), argv[0] == "fg")?;
                     return Ok(true);
                 }
-                "echo" | "pwd" | "cd" | "exit" => return super::run_command(line, None),
+                "echo" | "pwd" | "cd" | "exit" | "ps" | "kill" => return super::run_command(line, None),
                 program if program.ends_with(".app") => return super::run_command(line, None),
                 _ => {}
             }
