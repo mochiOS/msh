@@ -1,4 +1,5 @@
-use std::env;
+#[path = "environment.rs"]
+pub(crate) mod environment;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RedirectKind {
@@ -194,7 +195,7 @@ fn expand_variable(chars: &[char], index: &mut usize, output: &mut String) -> Re
         }
         let name: String = chars[start + 1..end].iter().collect();
         validate_variable_name(&name)?;
-        output.push_str(&env::var(name).unwrap_or_default());
+        output.push_str(&environment::value(&name));
         *index = end;
         return Ok(());
     }
@@ -210,12 +211,12 @@ fn expand_variable(chars: &[char], index: &mut usize, output: &mut String) -> Re
         return Ok(());
     }
     let name: String = chars[start..end].iter().collect();
-    output.push_str(&env::var(name).unwrap_or_default());
+    output.push_str(&environment::value(&name));
     *index = end - 1;
     Ok(())
 }
 
-fn validate_variable_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_variable_name(name: &str) -> Result<(), String> {
     let mut characters = name.chars();
     if !characters
         .next()

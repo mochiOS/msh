@@ -336,7 +336,7 @@ impl Shell {
                 let program = argv
                     .first()
                     .ok_or_else(|| io::Error::other("empty command"))?;
-                if matches!(program.as_str(), "cd" | "exit" | "fg" | "bg" | "jobs")
+                if matches!(program.as_str(), "cd" | "exit" | "export" | "unset" | "fg" | "bg" | "jobs")
                     || program.ends_with(".app")
                 {
                     return Err(io::Error::other(
@@ -358,6 +358,7 @@ impl Shell {
                         "interactive"
                     },
                 );
+                syntax::environment::apply(&mut command);
                 if let Some(stdout) = previous.take() {
                     command.stdin(Stdio::from(stdout));
                 }
@@ -469,6 +470,7 @@ impl Shell {
                     self.resume(argv.get(1), argv[0] == "fg")?;
                     return Ok(true);
                 }
+                "export" | "unset" => return syntax::environment::builtin(spec),
                 "echo" | "pwd" | "cd" | "exit" | "ps" | "kill" => return super::run_command(line, None),
                 program if program.ends_with(".app") => return super::run_command(line, None),
                 _ => {}

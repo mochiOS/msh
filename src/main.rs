@@ -21,6 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod command;
+use syntax::environment;
 mod job_state;
 mod pty_shell;
 mod syntax;
@@ -520,6 +521,9 @@ fn spawn_external(
     if policy.background {
         eprintln!("msh: background launch path for {}", argv[0]);
         let mut command = command::create(&path, &argv[1..], &shell_endpoint_str, &prompt_mode);
+        if !is_app_bundle {
+            environment::apply(&mut command);
+        }
         apply_redirects(&mut command, redirects)?;
         let mut child = command.spawn()?;
         return wait_foreground_child(&mut child, policy, None);
@@ -538,6 +542,7 @@ fn spawn_external(
     }
 
     let mut command = command::create(&path, &argv[1..], &shell_endpoint_str, &prompt_mode);
+    environment::apply(&mut command);
     apply_redirects(&mut command, redirects)?;
     let mut child = command.spawn()?;
     wait_foreground_child(&mut child, policy, foreground_input)
@@ -612,20 +617,20 @@ fn execute_pipeline(
         }
         let mut argv = parsed_argv.to_vec();
         argv[0] = match argv[0].as_str() {
-            "cd" | "exit" => {
+            "cd" | "exit" | "export" | "unset" => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("{} cannot be used in a pipeline", argv[0]),
                 ));
             }
-            _ => resolve_command_path(&argv[0])?,
+            program if program.ends_with(".app") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "applications cannot be used in a pipeline",
+                ));
+            }
+            program => resolve_command_path(program)?,
         };
-        if argv[0].ends_with(".app") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "applications cannot be used in a pipeline",
-            ));
-        }
         let shell_endpoint = SHELL_ENDPOINT.load(Ordering::Relaxed).to_string();
         let prompt_mode = if policy.deny_prompts { "deny" } else { "interactive" };
         let mut command = command::create(&argv[0], &argv[1..], &shell_endpoint, prompt_mode);
@@ -638,6 +643,7 @@ fn execute_pipeline(
         if !last {
             command.stdout(Stdio::piped());
         }
+        environment::apply(&mut command);
         apply_redirects(&mut command, &command_spec.redirects)?;
         let mut child = command.spawn()?;
         previous_stdout = if last { None } else { child.stdout.take() };
@@ -786,6 +792,7 @@ fn run_command(line: &str, foreground_input: Option<&mut StdioInput>) -> io::Res
 
     match argv[0].as_str() {
         "exit" => Ok(false),
+        "export" | "unset" => environment::builtin(command),
         "ps" => {
             let mut output = builtin_output(&command.redirects)?;
             let mut records = vec![0; syscall::PROCESS_INFO_RECORD_SIZE * 256];
