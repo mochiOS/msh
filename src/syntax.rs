@@ -6,6 +6,8 @@ pub(crate) enum RedirectKind {
     Input,
     Output,
     Append,
+    ErrorOutput,
+    ErrorAppend,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,9 +32,7 @@ pub(crate) struct Pipeline {
 enum Token {
     Word(String),
     Pipe,
-    Input,
-    Output,
-    Append,
+    Redirect(RedirectKind),
     Background,
 }
 
@@ -60,18 +60,12 @@ pub(crate) fn parse_with_status(source: &str, status: Option<i32>) -> Result<Pip
                 }
                 pipeline.commands.push(core::mem::take(&mut command));
             }
-            token @ (Token::Input | Token::Output | Token::Append) => {
+            Token::Redirect(kind) => {
                 let Some(Token::Word(path)) = tokens.get(index + 1) else {
                     return Err("redirection requires a file path".into());
                 };
-                let kind = match token {
-                    Token::Input => RedirectKind::Input,
-                    Token::Output => RedirectKind::Output,
-                    Token::Append => RedirectKind::Append,
-                    _ => unreachable!(),
-                };
                 command.redirects.push(Redirect {
-                    kind,
+                    kind: kind.clone(),
                     path: path.clone(),
                 });
                 index += 1;
@@ -84,6 +78,13 @@ pub(crate) fn parse_with_status(source: &str, status: Option<i32>) -> Result<Pip
             return Ok(pipeline);
         }
         return Err("expected a command after '|'".into());
+    }
+    if pipeline.commands.is_empty() && !pipeline.background
+        && command.redirects.iter().any(|r| matches!(r.kind, RedirectKind::ErrorOutput | RedirectKind::ErrorAppend))
+        && (matches!(command.argv[0].as_str(), "jobs" | "fg" | "bg" | "export" | "unset" |
+            "echo" | "pwd" | "cd" | "exit" | "ps" | "kill") || command.argv[0].ends_with(".app"))
+    {
+        return Err("stderr redirection requires an external command".into());
     }
     pipeline.commands.push(command);
     Ok(pipeline)
@@ -147,16 +148,27 @@ fn lex(source: &str, status: Option<i32>) -> Result<Vec<Token>, String> {
                 expand_variable(&chars, &mut index, &mut word, status)?;
                 word_started = true;
             }
+            // An IO number must be literal, unquoted and immediately adjacent.
+            '2' if !word_started && chars.get(index + 1) == Some(&'>') => {
+                index += 1;
+                let kind = if chars.get(index + 1) == Some(&'>') {
+                    index += 1;
+                    RedirectKind::ErrorAppend
+                } else {
+                    RedirectKind::ErrorOutput
+                };
+                tokens.push(Token::Redirect(kind));
+            }
             '|' | '<' | '>' | '&' => {
                 finish_word(&mut tokens, &mut word, &mut word_started);
                 if character == '>' && chars.get(index + 1) == Some(&'>') {
-                    tokens.push(Token::Append);
+                    tokens.push(Token::Redirect(RedirectKind::Append));
                     index += 1;
                 } else {
                     tokens.push(match character {
                         '|' => Token::Pipe,
-                        '<' => Token::Input,
-                        '>' => Token::Output,
+                        '<' => Token::Redirect(RedirectKind::Input),
+                        '>' => Token::Redirect(RedirectKind::Output),
                         '&' => Token::Background,
                         _ => unreachable!(),
                     });
@@ -272,6 +284,25 @@ mod tests {
                 path: "output.txt".into()
             }]
         );
+    }
+
+    #[test]
+    fn only_literal_adjacent_two_redirects_stderr() {
+        let parsed = parse_pipeline("tool 2> 'err log' >out 2>>more").unwrap();
+        let command = &parsed.commands[0];
+        assert_eq!(command.argv, ["tool"]);
+        assert_eq!(command.redirects[0].path, "err log");
+        assert_eq!(command.redirects[0].kind, RedirectKind::ErrorOutput);
+        assert_eq!(command.redirects[1].kind, RedirectKind::Output);
+        assert_eq!(command.redirects[2].kind, RedirectKind::ErrorAppend);
+        for input in ["tool 2 >out", "tool '2'>out", r"tool \2>out", "tool $?>out", "tool 12>out"] {
+            let command = &parse_with_status(input, Some(2)).unwrap().commands[0];
+            assert_eq!(command.argv.len(), 2);
+            assert_eq!(command.redirects[0].kind, RedirectKind::Output);
+        }
+        for input in ["tool 2>", "tool 2>>", "tool 2>&1", "exit 2>out"] {
+            assert!(parse_pipeline(input).is_err());
+        }
     }
 
     #[test]

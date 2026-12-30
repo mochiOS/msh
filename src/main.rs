@@ -14,7 +14,8 @@ mod pty_launch_probe;
 use std::env;
 use std::ffi::CString;
 use std::fs;
-use std::fs::{File, OpenOptions};
+mod redirect;
+use redirect::{apply_redirects, builtin_output};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -546,61 +547,6 @@ fn spawn_external(
     apply_redirects(&mut command, redirects)?;
     let mut child = command.spawn()?;
     wait_foreground_child(&mut child, policy, foreground_input)
-}
-
-fn apply_redirects(command: &mut Command, redirects: &[syntax::Redirect]) -> io::Result<()> {
-    for redirect in redirects {
-        match redirect.kind {
-            syntax::RedirectKind::Input => {
-                command.stdin(Stdio::from(File::open(&redirect.path)?));
-            }
-            syntax::RedirectKind::Output => {
-                command.stdout(Stdio::from(
-                    OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&redirect.path)?,
-                ));
-            }
-            syntax::RedirectKind::Append => {
-                command.stdout(Stdio::from(
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&redirect.path)?,
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn builtin_output(redirects: &[syntax::Redirect]) -> io::Result<Box<dyn Write>> {
-    let mut output: Box<dyn Write> = Box::new(io::stdout());
-    for redirect in redirects {
-        match redirect.kind {
-            syntax::RedirectKind::Input => {}
-            syntax::RedirectKind::Output => {
-                output = Box::new(
-                    OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&redirect.path)?,
-                );
-            }
-            syntax::RedirectKind::Append => {
-                output = Box::new(
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&redirect.path)?,
-                );
-            }
-        }
-    }
-    Ok(output)
 }
 
 fn execute_pipeline(

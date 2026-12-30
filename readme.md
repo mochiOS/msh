@@ -63,3 +63,16 @@ IssueやPull Requestを歓迎します。
 
 - [msh の目標と設計方針](docs/design.md)
 - [ライセンス](license)
+
+## 外部コマンドのエラーを保存する
+
+```sh
+ls /tmp/missing >files.log 2>errors.log
+echo $?
+ls /tmp/another-missing 2>>errors.log
+cat errors.log
+```
+
+`2>` は標準エラーを上書きし、`2>>` は追記します。数字と記号の間には空白を入れません。
+パイプラインでは指定したコマンドだけに適用されます。組み込みコマンドの標準エラーの転送と
+`2>&1` による出力の統合には対応していません。
