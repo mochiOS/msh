@@ -37,10 +37,10 @@ enum Token {
 }
 
 pub(crate) fn parse_pipeline(source: &str) -> Result<Pipeline, String> {
-    parse_with_status(source, None)
+    parse_with_status(source, &[])
 }
 
-pub(crate) fn parse_with_status(source: &str, status: Option<i32>) -> Result<Pipeline, String> {
+pub(crate) fn parse_with_status(source: &str, status: &[i32]) -> Result<Pipeline, String> {
     let tokens = lex(source, status)?;
     let mut pipeline = Pipeline::default();
     let mut command = CommandSpec::default();
@@ -90,7 +90,7 @@ pub(crate) fn parse_with_status(source: &str, status: Option<i32>) -> Result<Pip
     Ok(pipeline)
 }
 
-fn lex(source: &str, status: Option<i32>) -> Result<Vec<Token>, String> {
+fn lex(source: &str, status: &[i32]) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -199,9 +199,9 @@ fn finish_word(tokens: &mut Vec<Token>, word: &mut String, started: &mut bool) {
     }
 }
 
-fn expand_variable(chars: &[char], index: &mut usize, output: &mut String, status: Option<i32>) -> Result<(), String> {
+fn expand_variable(chars: &[char], index: &mut usize, output: &mut String, status: &[i32]) -> Result<(), String> {
     let start = *index + 1;
-    if let Some(code) = status {
+    if let Some(code) = status.last() {
         let width = if chars.get(start) == Some(&'?') {
             1
         } else if chars[start..].starts_with(&['{', '?', '}']) {
@@ -224,6 +224,25 @@ fn expand_variable(chars: &[char], index: &mut usize, output: &mut String, statu
             return Err("unterminated parameter expansion".into());
         }
         let name: String = chars[start + 1..end].iter().collect();
+        if !status.is_empty() && name.starts_with("PIPESTATUS[") {
+            let subscript = name["PIPESTATUS[".len()..].strip_suffix(']')
+                .ok_or("expected closing bracket in PIPESTATUS")?;
+            if subscript == "@" || subscript == "*" {
+                for (position, value) in status.iter().enumerate() {
+                    if position > 0 {
+                        output.push(' ');
+                    }
+                    output.push_str(&value.to_string());
+                }
+            } else {
+                let stage = subscript.parse::<usize>().map_err(|_| "invalid PIPESTATUS index")?;
+                if let Some(value) = status.get(stage) {
+                    output.push_str(&value.to_string());
+                }
+            }
+            *index = end;
+            return Ok(());
+        }
         validate_variable_name(&name)?;
         output.push_str(&environment::value(&name));
         *index = end;
@@ -263,11 +282,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expands_pipeline_status_by_stage() {
+        let line = r#"echo "${PIPESTATUS[@]}" ${PIPESTATUS[1]} ${PIPESTATUS[3]} '${PIPESTATUS[0]}' $?"#;
+        let parsed = parse_with_status(line, &[7, 9, 0]).unwrap();
+        assert_eq!(parsed.commands[0].argv, ["echo", "7 9 0", "9", "", "${PIPESTATUS[0]}", "0"]);
+        assert!(parse_with_status("echo ${PIPESTATUS[x]}", &[0]).is_err());
+    }
+
+    #[test]
     fn expands_foreground_status_only_in_expandable_words() {
-        let parsed = parse_with_status(r#"echo $? "rc=${?}" '$?' \$? > file-$?"#, Some(137)).unwrap();
+        let parsed = parse_with_status(r#"echo $? "rc=${?}" '$?' \$? > file-$?"#, &[137]).unwrap();
         assert_eq!(parsed.commands[0].argv, ["echo", "137", "rc=137", "$?", "$?"]);
         assert_eq!(parsed.commands[0].redirects[0].path, "file-137");
-        assert_eq!(parse_with_status("echo $?", Some(0)).unwrap().commands[0].argv[1], "0");
+        assert_eq!(parse_with_status("echo $?", &[0]).unwrap().commands[0].argv[1], "0");
         assert_eq!(parse_pipeline("echo $?").unwrap().commands[0].argv[1], "$?");
     }
 
@@ -296,7 +323,7 @@ mod tests {
         assert_eq!(command.redirects[1].kind, RedirectKind::Output);
         assert_eq!(command.redirects[2].kind, RedirectKind::ErrorAppend);
         for input in ["tool 2 >out", "tool '2'>out", r"tool \2>out", "tool $?>out", "tool 12>out"] {
-            let command = &parse_with_status(input, Some(2)).unwrap().commands[0];
+            let command = &parse_with_status(input, &[2]).unwrap().commands[0];
             assert_eq!(command.argv.len(), 2);
             assert_eq!(command.redirects[0].kind, RedirectKind::Output);
         }

@@ -83,17 +83,41 @@ struct Job {
     label: String,
     program: String,
     members: Members,
-    last_pid: i32,
-    exit_code: i32,
+    exit_codes: Vec<i32>,
     stop_signal: i32,
     attributes: Option<libc::termios>,
 }
+#[test]
+fn interrupted_wait_keeps_stage_results_for_later_reaping() {
+    let mut job = Job {
+        id: 1,
+        group: 10,
+        label: String::new(),
+        program: String::new(),
+        members: Members::new(),
+        exit_codes: vec![7, 0],
+        stop_signal: libc::SIGTSTP,
+        attributes: None,
+    };
+    job.members.push(10);
+    job.members.push(11);
+    job.members.update(10, State::Done);
+    assert_eq!(job.foreground_status(), [1]);
+    job.members.update(11, State::Stopped);
+    assert_eq!(job.foreground_status(), [128 + libc::SIGTSTP]);
+    job.members.resume();
+    job.exit_codes[1] = 3;
+    job.members.update(11, State::Done);
+    assert_eq!(job.foreground_status(), [7, 3]);
+}
+
 impl Job {
-    fn foreground_status(&self) -> i32 {
-        if self.members.state() == State::Stopped {
-            128 + self.stop_signal
-        } else {
-            self.exit_code
+    fn foreground_status(&mut self) -> Vec<i32> {
+        // A failed wait or terminal handoff can leave a live job in the job table.
+        match self.members.state() {
+            State::Done => std::mem::take(&mut self.exit_codes),
+            State::Stopped => vec![128 + self.stop_signal],
+            State::Running => vec![1],
         }
     }
 
@@ -102,7 +126,7 @@ impl Job {
     }
     fn poll(&mut self) -> io::Result<State> {
         let entries: Vec<_> = self.members.entries().collect();
-        for (pid, state) in entries {
+        for (index, (pid, state)) in entries.into_iter().enumerate() {
             if state == State::Done {
                 continue;
             }
@@ -134,8 +158,8 @@ impl Job {
                     State::Running
                 };
                 // The final stage may exit before the rest of the pipeline.
-                if pid == self.last_pid && state == State::Done {
-                    self.exit_code = if libc::WIFEXITED(status) {
+                if state == State::Done {
+                    self.exit_codes[index] = if libc::WIFEXITED(status) {
                         libc::WEXITSTATUS(status)
                     } else {
                         128 + libc::WTERMSIG(status)
@@ -190,7 +214,7 @@ struct Shell {
     flags: i32,
     jobs: Vec<Job>,
     next_job: usize,
-    last_status: i32,
+    last_status: Vec<i32>,
 }
 impl Shell {
     fn new(login: bool) -> io::Result<Self> {
@@ -239,7 +263,7 @@ impl Shell {
             flags,
             jobs: Vec::new(),
             next_job: 1,
-            last_status: 0,
+            last_status: vec![0],
         })
     }
     fn restore(&self) -> io::Result<()> {
@@ -349,8 +373,7 @@ impl Shell {
             label: label.to_owned(),
             program: String::new(),
             members: Members::new(),
-            last_pid: 0,
-            exit_code: 0,
+            exit_codes: Vec::with_capacity(pipeline.commands.len()),
             stop_signal: 0,
             attributes: None,
         };
@@ -401,7 +424,7 @@ impl Shell {
                 }
                 previous = child.stdout.take();
                 job.members.push(pid);
-                job.last_pid = pid;
+                job.exit_codes.push(0);
             }
             Ok(())
         })();
@@ -474,10 +497,10 @@ impl Shell {
         Ok(())
     }
     fn command(&mut self, line: &str) -> io::Result<bool> {
-        let pipeline = match syntax::parse_with_status(line, Some(self.last_status)) {
+        let pipeline = match syntax::parse_with_status(line, &self.last_status) {
             Ok(parsed) => parsed,
             Err(message) => {
-                self.last_status = 2;
+                self.last_status = vec![2];
                 eprintln!("msh: syntax error: {message}");
                 return Ok(true);
             }
@@ -485,7 +508,7 @@ impl Shell {
         let Some(spec) = pipeline.commands.first() else {
             return Ok(true);
         };
-        self.last_status = 0;
+        self.last_status = vec![0];
         if pipeline.commands.len() == 1 && !pipeline.background {
             let argv = &spec.argv;
             match argv[0].as_str() {
@@ -523,7 +546,7 @@ impl Shell {
             self.refresh()?;
             super::drain_terminal_feedback()?;
             if INTERRUPTED.swap(false, Ordering::Relaxed) {
-                self.last_status = 128 + libc::SIGINT;
+                self.last_status = vec![128 + libc::SIGINT];
                 line.clear();
                 writeln!(io::stdout())?;
                 print_prompt()?;
@@ -555,7 +578,7 @@ impl Shell {
                 break;
             }
             if INTERRUPTED.swap(false, Ordering::Relaxed) {
-                self.last_status = 128 + libc::SIGINT;
+                self.last_status = vec![128 + libc::SIGINT];
                 line.clear();
                 discarding = false;
                 writeln!(io::stdout())?;
@@ -564,7 +587,7 @@ impl Shell {
             }
             if !discarding && line.len() + count as usize > 64 * 1024 {
                 line.clear();
-                self.last_status = 2;
+                self.last_status = vec![2];
                 discarding = true;
                 writeln!(io::stderr(), "msh: command line is too long")?;
             }
@@ -584,17 +607,17 @@ impl Shell {
                     Ok(false) => break,
                     Ok(true) => {}
                     Err(error) => {
-                        self.last_status = match error.kind() {
+                        self.last_status = vec![match error.kind() {
                             io::ErrorKind::NotFound => 127,
                             io::ErrorKind::PermissionDenied => 126,
                             _ => 1,
-                        };
+                        }];
                         self.restore()?;
                         writeln!(io::stderr(), "msh: {error}")?;
                     }
                 },
                 Err(_) => {
-                    self.last_status = 2;
+                    self.last_status = vec![2];
                     writeln!(io::stderr(), "msh: command is not UTF-8")?;
                 }
             }
