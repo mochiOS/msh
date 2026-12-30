@@ -83,9 +83,20 @@ struct Job {
     label: String,
     program: String,
     members: Members,
+    last_pid: i32,
+    exit_code: i32,
+    stop_signal: i32,
     attributes: Option<libc::termios>,
 }
 impl Job {
+    fn foreground_status(&self) -> i32 {
+        if self.members.state() == State::Stopped {
+            128 + self.stop_signal
+        } else {
+            self.exit_code
+        }
+    }
+
     fn notify(&self, number: i32) -> io::Result<()> {
         cvt(unsafe { libc::kill(-self.group, number) }).map(|_| ())
     }
@@ -115,12 +126,21 @@ impl Job {
                     return Err(error);
                 }
                 let state = if libc::WIFSTOPPED(status) {
+                    self.stop_signal = libc::WSTOPSIG(status);
                     State::Stopped
                 } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                     State::Done
                 } else {
                     State::Running
                 };
+                // The final stage may exit before the rest of the pipeline.
+                if pid == self.last_pid && state == State::Done {
+                    self.exit_code = if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status)
+                    } else {
+                        128 + libc::WTERMSIG(status)
+                    };
+                }
                 self.members.update(pid, state);
                 if state == State::Done {
                     break;
@@ -170,6 +190,7 @@ struct Shell {
     flags: i32,
     jobs: Vec<Job>,
     next_job: usize,
+    last_status: i32,
 }
 impl Shell {
     fn new(login: bool) -> io::Result<Self> {
@@ -218,6 +239,7 @@ impl Shell {
             flags,
             jobs: Vec::new(),
             next_job: 1,
+            last_status: 0,
         })
     }
     fn restore(&self) -> io::Result<()> {
@@ -327,6 +349,9 @@ impl Shell {
             label: label.to_owned(),
             program: String::new(),
             members: Members::new(),
+            last_pid: 0,
+            exit_code: 0,
+            stop_signal: 0,
             attributes: None,
         };
         let mut previous = None;
@@ -376,6 +401,7 @@ impl Shell {
                 }
                 previous = child.stdout.take();
                 job.members.push(pid);
+                job.last_pid = pid;
             }
             Ok(())
         })();
@@ -393,6 +419,7 @@ impl Shell {
         set_title(&job.program);
         let waited = self.wait(&mut job);
         let restored = restore.restore();
+        self.last_status = job.foreground_status();
         if job.members.state() != State::Done {
             self.save(job)?;
         }
@@ -430,6 +457,7 @@ impl Shell {
                 self.wait(&mut job)
             })();
             let restored = restore.restore();
+            self.last_status = job.foreground_status();
             if job.members.state() != State::Done {
                 self.jobs.insert(index, job);
             }
@@ -446,10 +474,18 @@ impl Shell {
         Ok(())
     }
     fn command(&mut self, line: &str) -> io::Result<bool> {
-        let pipeline = syntax::parse_pipeline(line).map_err(io::Error::other)?;
+        let pipeline = match syntax::parse_with_status(line, Some(self.last_status)) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.last_status = 2;
+                eprintln!("msh: syntax error: {message}");
+                return Ok(true);
+            }
+        };
         let Some(spec) = pipeline.commands.first() else {
             return Ok(true);
         };
+        self.last_status = 0;
         if pipeline.commands.len() == 1 && !pipeline.background {
             let argv = &spec.argv;
             match argv[0].as_str() {
@@ -471,8 +507,8 @@ impl Shell {
                     return Ok(true);
                 }
                 "export" | "unset" => return syntax::environment::builtin(spec),
-                "echo" | "pwd" | "cd" | "exit" | "ps" | "kill" => return super::run_command(line, None),
-                program if program.ends_with(".app") => return super::run_command(line, None),
+                "echo" | "pwd" | "cd" | "exit" | "ps" | "kill" => return super::run_parsed(&pipeline, None),
+                program if program.ends_with(".app") => return super::run_parsed(&pipeline, None),
                 _ => {}
             }
         }
@@ -487,6 +523,7 @@ impl Shell {
             self.refresh()?;
             super::drain_terminal_feedback()?;
             if INTERRUPTED.swap(false, Ordering::Relaxed) {
+                self.last_status = 128 + libc::SIGINT;
                 line.clear();
                 writeln!(io::stdout())?;
                 print_prompt()?;
@@ -518,6 +555,7 @@ impl Shell {
                 break;
             }
             if INTERRUPTED.swap(false, Ordering::Relaxed) {
+                self.last_status = 128 + libc::SIGINT;
                 line.clear();
                 discarding = false;
                 writeln!(io::stdout())?;
@@ -526,6 +564,7 @@ impl Shell {
             }
             if !discarding && line.len() + count as usize > 64 * 1024 {
                 line.clear();
+                self.last_status = 2;
                 discarding = true;
                 writeln!(io::stderr(), "msh: command line is too long")?;
             }
@@ -545,11 +584,19 @@ impl Shell {
                     Ok(false) => break,
                     Ok(true) => {}
                     Err(error) => {
+                        self.last_status = match error.kind() {
+                            io::ErrorKind::NotFound => 127,
+                            io::ErrorKind::PermissionDenied => 126,
+                            _ => 1,
+                        };
                         self.restore()?;
                         writeln!(io::stderr(), "msh: {error}")?;
                     }
                 },
-                Err(_) => writeln!(io::stderr(), "msh: command is not UTF-8")?,
+                Err(_) => {
+                    self.last_status = 2;
+                    writeln!(io::stderr(), "msh: command is not UTF-8")?;
+                }
             }
             line.clear();
             print_prompt()?;

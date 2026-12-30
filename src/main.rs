@@ -770,6 +770,10 @@ fn run_command(line: &str, foreground_input: Option<&mut StdioInput>) -> io::Res
             return Ok(true);
         }
     };
+    run_parsed(&pipeline, foreground_input)
+}
+
+fn run_parsed(pipeline: &syntax::Pipeline, foreground_input: Option<&mut StdioInput>) -> io::Result<bool> {
     if pipeline.background {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -777,7 +781,7 @@ fn run_command(line: &str, foreground_input: Option<&mut StdioInput>) -> io::Res
         ));
     }
     if pipeline.commands.len() > 1 {
-        if let Err(error) = execute_pipeline(&pipeline, foreground_input) {
+        if let Err(error) = execute_pipeline(pipeline, foreground_input) {
             eprintln!("msh: {error}");
         }
         return Ok(true);

@@ -37,7 +37,11 @@ enum Token {
 }
 
 pub(crate) fn parse_pipeline(source: &str) -> Result<Pipeline, String> {
-    let tokens = lex(source)?;
+    parse_with_status(source, None)
+}
+
+pub(crate) fn parse_with_status(source: &str, status: Option<i32>) -> Result<Pipeline, String> {
+    let tokens = lex(source, status)?;
     let mut pipeline = Pipeline::default();
     let mut command = CommandSpec::default();
     let mut index = 0;
@@ -85,7 +89,7 @@ pub(crate) fn parse_pipeline(source: &str) -> Result<Pipeline, String> {
     Ok(pipeline)
 }
 
-fn lex(source: &str) -> Result<Vec<Token>, String> {
+fn lex(source: &str, status: Option<i32>) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
     let mut word = String::new();
@@ -115,7 +119,7 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
                     };
                     word.push(*escaped);
                 }
-                '$' => expand_variable(&chars, &mut index, &mut word)?,
+                '$' => expand_variable(&chars, &mut index, &mut word, status)?,
                 _ => word.push(character),
             }
             index += 1;
@@ -140,7 +144,7 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
                 word_started = true;
             }
             '$' => {
-                expand_variable(&chars, &mut index, &mut word)?;
+                expand_variable(&chars, &mut index, &mut word, status)?;
                 word_started = true;
             }
             '|' | '<' | '>' | '&' => {
@@ -183,8 +187,22 @@ fn finish_word(tokens: &mut Vec<Token>, word: &mut String, started: &mut bool) {
     }
 }
 
-fn expand_variable(chars: &[char], index: &mut usize, output: &mut String) -> Result<(), String> {
+fn expand_variable(chars: &[char], index: &mut usize, output: &mut String, status: Option<i32>) -> Result<(), String> {
     let start = *index + 1;
+    if let Some(code) = status {
+        let width = if chars.get(start) == Some(&'?') {
+            1
+        } else if chars[start..].starts_with(&['{', '?', '}']) {
+            3
+        } else {
+            0
+        };
+        if width > 0 {
+            output.push_str(&code.to_string());
+            *index += width;
+            return Ok(());
+        }
+    }
     if chars.get(start) == Some(&'{') {
         let mut end = start + 1;
         while chars.get(end).is_some_and(|character| *character != '}') {
@@ -231,6 +249,15 @@ pub(crate) fn validate_variable_name(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_foreground_status_only_in_expandable_words() {
+        let parsed = parse_with_status(r#"echo $? "rc=${?}" '$?' \$? > file-$?"#, Some(137)).unwrap();
+        assert_eq!(parsed.commands[0].argv, ["echo", "137", "rc=137", "$?", "$?"]);
+        assert_eq!(parsed.commands[0].redirects[0].path, "file-137");
+        assert_eq!(parse_with_status("echo $?", Some(0)).unwrap().commands[0].argv[1], "0");
+        assert_eq!(parse_pipeline("echo $?").unwrap().commands[0].argv[1], "$?");
+    }
 
     #[test]
     fn parses_quotes_pipeline_and_redirections() {
