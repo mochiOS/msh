@@ -17,6 +17,28 @@ fn open(redirect: &Redirect) -> io::Result<File> {
         .open(&redirect.path)
 }
 
+/// Connect one stage before applying its explicit file redirections. Always
+/// pass a reader to the next stage, even if a file replaces this writer.
+pub(crate) fn connect_stage(
+    command: &mut Command,
+    previous: &mut Option<io::PipeReader>,
+    has_next: bool,
+    pipe_stderr: bool,
+) -> io::Result<()> {
+    if let Some(reader) = previous.take() {
+        command.stdin(reader);
+    }
+    if has_next {
+        let (reader, writer) = io::pipe()?;
+        if pipe_stderr {
+            command.stderr(writer.try_clone()?);
+        }
+        command.stdout(writer);
+        *previous = Some(reader);
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_redirects(command: &mut Command, redirects: &[Redirect]) -> io::Result<()> {
     use RedirectKind::*;
     for redirect in redirects {

@@ -18,7 +18,7 @@ mod redirect;
 use redirect::{apply_redirects, builtin_output};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod command;
@@ -580,19 +580,15 @@ fn execute_pipeline(
         let shell_endpoint = SHELL_ENDPOINT.load(Ordering::Relaxed).to_string();
         let prompt_mode = if policy.deny_prompts { "deny" } else { "interactive" };
         let mut command = command::create(&argv[0], &argv[1..], &shell_endpoint, prompt_mode);
-        if let Some(stdout) = previous_stdout.take() {
-            command.stdin(Stdio::from(stdout));
-        } else if index != 0 {
-            command.stdin(Stdio::null());
-        }
-        let last = index + 1 == pipeline.commands.len();
-        if !last {
-            command.stdout(Stdio::piped());
-        }
+        redirect::connect_stage(
+            &mut command,
+            &mut previous_stdout,
+            index + 1 != pipeline.commands.len(),
+            command_spec.pipe_stderr,
+        )?;
         environment::apply(&mut command);
         apply_redirects(&mut command, &command_spec.redirects)?;
-        let mut child = command.spawn()?;
-        previous_stdout = if last { None } else { child.stdout.take() };
+        let child = command.spawn()?;
         children.push((child, policy));
     }
 

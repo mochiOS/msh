@@ -9,7 +9,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -407,22 +407,21 @@ impl Shell {
                     },
                 );
                 syntax::environment::apply(&mut command);
-                if let Some(stdout) = previous.take() {
-                    command.stdin(Stdio::from(stdout));
-                }
-                if index + 1 != pipeline.commands.len() {
-                    command.stdout(Stdio::piped());
-                }
+                super::redirect::connect_stage(
+                    &mut command,
+                    &mut previous,
+                    index + 1 != pipeline.commands.len(),
+                    spec.pipe_stderr,
+                )?;
                 super::apply_redirects(&mut command, &spec.redirects)?;
                 self.configure(&mut command, job.group, !background)?;
-                let mut child = command
+                let child = command
                     .spawn()
                     .map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
                 let pid = child.id() as i32;
                 if job.group == 0 {
                     job.group = pid;
                 }
-                previous = child.stdout.take();
                 job.members.push(pid);
                 job.exit_codes.push(0);
             }

@@ -20,6 +20,7 @@ pub(crate) struct Redirect {
 pub(crate) struct CommandSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) redirects: Vec<Redirect>,
+    pub(crate) pipe_stderr: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub(crate) struct Pipeline {
 enum Token {
     Word(String),
     Pipe,
+    PipeBoth,
     Redirect(RedirectKind),
     Background,
 }
@@ -54,7 +56,11 @@ pub(crate) fn parse_with_status(source: &str, status: &[i32]) -> Result<Pipeline
                 pipeline.background = true;
             }
             Token::Word(word) => command.argv.push(word.clone()),
-            Token::Pipe => {
+            Token::Pipe | Token::PipeBoth => {
+                command.pipe_stderr = tokens[index] == Token::PipeBoth;
+                if command.pipe_stderr && command.redirects.iter().any(|r| r.kind != RedirectKind::Input) {
+                    return Err("cannot combine |& with an output redirection".into());
+                }
                 if command.argv.is_empty() {
                     return Err("expected a command before '|'".into());
                 }
@@ -166,6 +172,10 @@ fn lex(source: &str, status: &[i32]) -> Result<Vec<Token>, String> {
                     index += 1;
                 } else {
                     tokens.push(match character {
+                        '|' if chars.get(index + 1) == Some(&'&') => {
+                            index += 1;
+                            Token::PipeBoth
+                        }
                         '|' => Token::Pipe,
                         '<' => Token::Redirect(RedirectKind::Input),
                         '>' => Token::Redirect(RedirectKind::Output),
@@ -329,6 +339,18 @@ mod tests {
         }
         for input in ["tool 2>", "tool 2>>", "tool 2>&1", "exit 2>out"] {
             assert!(parse_pipeline(input).is_err());
+        }
+    }
+
+    #[test]
+    fn combined_pipe_only_binds_adjacent_unquoted_operators() {
+        let parsed = parse_pipeline("tool '|&' <input |& cat | sink").unwrap();
+        assert_eq!(parsed.commands[0].argv, ["tool", "|&"]);
+        assert!(parsed.commands[0].pipe_stderr);
+        assert!(!parsed.commands[1].pipe_stderr);
+        assert!(!parsed.background);
+        for input in ["tool |&", "tool | & cat", "tool 2>err |& cat", "tool >out |& cat"] {
+            assert!(parse_pipeline(input).is_err(), "{input}");
         }
     }
 
